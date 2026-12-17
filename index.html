@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>swapgs64</title>
+  <meta name="description" content="Reverse engineering and Windows internals by swapgs64." />
+  <meta name="theme-color" content="#f4efdc" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0b0b0a" media="(prefers-color-scheme: dark)" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23ffd400'/%3E%3Cpath d='M18 44V20h8v9h12v-9h8v24h-8v-8H26v8z' fill='%230d0d0d'/%3E%3C/svg%3E" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400;1,8..60,500&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="progress"></div>
+  <div class="shell">
+    <aside class="rail">
+      <div class="rail-top">
+        <a href="#home" class="brand" data-nav-home="true">swapgs64</a>
+        <p class="rail-kicker">Archive</p>
+        <nav class="rail-nav" aria-label="Site">
+          <a href="#home" data-nav-home="true"><span>01</span> Index</a>
+          <a href="https://github.com/swapgs64" target="_blank" rel="noopener"><span>02</span> GitHub</a>
+        </nav>
+      </div>
+      <div class="rail-foot">
+        <span class="rail-status">Static</span>
+        <div class="rail-stripes" aria-hidden="true"></div>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <main id="app"></main>
+
+      <footer class="footer">
+        <span>swapgs64</span>
+        <a href="https://github.com/swapgs64" target="_blank" rel="noopener">github.com/swapgs64</a>
+        <a href="LICENSE" target="_blank" rel="noopener">GPL-3.0</a>
+      </footer>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/x86asm.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/cpp.min.js"></script>
+
+  <script>
+    const app = document.getElementById('app');
+    const progress = document.getElementById('progress');
+    let postsCache = [];
+
+    if (typeof marked !== 'undefined') {
+      marked.setOptions({ gfm: true, breaks: false });
+    }
+
+    let currentPostSlug = null;
+
+    const esc = s => String(s).replace(/[&<>"']/g, c => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    ));
+
+    async function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (e) {}
+      }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function slugify(text) {
+      return text
+        .toLowerCase()
+        .trim()
+        .replace(/<[^>]+>/g, '')
+        .replace(/[`*_~]/g, '')
+        .replace(/[^\w\s-]/g, '')
+        .replace(/\s/g, '-');
+    }
+
+    function enhanceHeadings() {
+      const headings = document.querySelectorAll('.md-content h1, .md-content h2, .md-content h3, .md-content h4, .md-content h5, .md-content h6');
+      const usedSlugs = new Set();
+
+      headings.forEach(h => {
+        let slug = slugify(h.textContent);
+        if (!slug) slug = 'heading';
+
+        if (usedSlugs.has(slug)) {
+          let i = 1;
+          while (usedSlugs.has(`${slug}-${i}`)) i++;
+          slug = `${slug}-${i}`;
+        }
+        usedSlugs.add(slug);
+        h.id = slug;
+      });
+    }
+
+    function enhanceTOC() {
+      const tocHeading = document.querySelector('.md-content #table-of-contents');
+      if (!tocHeading) return;
+
+      const nextEl = tocHeading.nextElementSibling;
+      if (nextEl && nextEl.tagName === 'UL') {
+        const wrapper = document.createElement('nav');
+        wrapper.className = 'toc-card';
+        wrapper.id = 'table-of-contents';
+        wrapper.setAttribute('aria-label', 'Table of Contents');
+
+        const header = document.createElement('div');
+        header.className = 'toc-header';
+        header.textContent = 'Table of Contents';
+
+        nextEl.classList.add('toc-list');
+
+        tocHeading.parentNode.insertBefore(wrapper, tocHeading);
+        wrapper.appendChild(header);
+        wrapper.appendChild(nextEl);
+        tocHeading.remove();
+      }
+    }
+
+    function enhanceLinks() {
+      document.querySelectorAll('.md-content a').forEach(a => {
+        const href = a.getAttribute('href');
+        if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+        }
+      });
+    }
+
+    async function loadIndex() {
+      if (!postsCache.length) {
+        const res = await fetch('posts.json');
+        postsCache = await res.json();
+      }
+      return postsCache;
+    }
+
+    async function loadMarkdown(slug) {
+      const res = await fetch(`posts/${slug}.md`);
+      if (!res.ok) throw new Error('Not found');
+      return await res.text();
+    }
+
+    const tagLink = t => `<a class="tag" href="#tag=${encodeURIComponent(t)}">${esc(t)}</a>`;
+
+    async function renderHome(tag) {
+      document.title = tag ? `${tag} | swapgs64` : 'swapgs64';
+      progress.style.opacity = 0;
+
+      let posts = [...await loadIndex()].sort((a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0));
+      if (tag) posts = posts.filter(p => p.tags.includes(tag));
+
+      const count = String(posts.length).padStart(2, '0');
+
+      app.innerHTML = `
+        <header class="index-head">
+          <div>
+            <h1 class="index-title">Index</h1>
+          </div>
+          <span class="index-count">${count} ${posts.length === 1 ? 'entry' : 'entries'}</span>
+        </header>
+        ${tag ? `<div class="filter-note">Filtered by <strong>${esc(tag)}</strong> <a href="#home" data-nav-home="true">Clear</a></div>` : ''}
+        <div class="post-list">
+          ${posts.map((p, i) => `
+            <article class="post-card">
+              <span class="post-num">${String(i + 1).padStart(2, '0')}</span>
+              <div class="post-body">
+                <a class="post-title" href="#p=${esc(p.slug)}">${esc(p.title)}</a>
+                <div class="tags">${p.tags.map(tagLink).join('')}</div>
+              </div>
+              <span class="post-arrow" aria-hidden="true">&rarr;</span>
+            </article>`).join('')}
+        </div>
+        ${posts.length ? '' : '<div class="status-msg">No posts with this tag. <a href="#home" data-nav-home="true">Show all posts</a></div>'}
+      `;
+    }
+
+    let mermaidPromise = null;
+
+    const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
+
+    async function waitForFonts() {
+      if (!document.fonts) return;
+      const sample = 'Aa09 ->()[]{}:;^~ çğıöşüÇĞİÖŞÜ';
+      try {
+        await Promise.all([
+          document.fonts.load(`400 14px 'JetBrains Mono'`, sample),
+          document.fonts.load(`500 14px 'JetBrains Mono'`, sample)
+        ]);
+        await document.fonts.ready;
+      } catch (e) {}
+    }
+
+    function getMermaid() {
+      if (!mermaidPromise) {
+        mermaidPromise = import('https://cdn.jsdelivr.net/npm/mermaid@11.16.1/dist/mermaid.esm.min.mjs')
+          .then(mod => {
+            const mermaid = mod.default;
+            const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            mermaid.initialize({
+              startOnLoad: false,
+              suppressErrorRendering: true,
+              theme: 'base',
+              securityLevel: 'loose',
+              fontFamily: MONO,
+              themeVariables: dark ? {
+                darkMode: true,
+                fontFamily: MONO,
+                fontSize: '14px',
+                background: '#141412',
+                primaryColor: '#1d1d19',
+                primaryTextColor: '#f4efdd',
+                primaryBorderColor: '#ffd400',
+                lineColor: '#a49b6a',
+                secondaryColor: '#2b2510',
+                tertiaryColor: '#141412',
+                mainBkg: '#1d1d19',
+                nodeBorder: '#ffd400',
+                clusterBkg: '#0b0b0a',
+                clusterBorder: '#444237',
+                edgeLabelBackground: '#141412',
+                textColor: '#f4efdd',
+                noteBkgColor: '#2b2510',
+                noteTextColor: '#f4efdd',
+                noteBorderColor: '#ffd400',
+                actorBkg: '#1d1d19',
+                actorBorder: '#ffd400',
+                actorTextColor: '#f4efdd',
+                actorLineColor: '#a49b6a',
+                signalColor: '#ffd400',
+                signalTextColor: '#f4efdd'
+              } : {
+                darkMode: false,
+                fontFamily: MONO,
+                fontSize: '14px',
+                background: '#fffdf4',
+                primaryColor: '#fff0a8',
+                primaryTextColor: '#0d0d0d',
+                primaryBorderColor: '#0d0d0d',
+                lineColor: '#5f5945',
+                secondaryColor: '#f3e7a8',
+                tertiaryColor: '#fffdf4',
+                mainBkg: '#fff0a8',
+                nodeBorder: '#0d0d0d',
+                clusterBkg: '#f4efdc',
+                clusterBorder: '#b7ae8f',
+                edgeLabelBackground: '#fffdf4',
+                textColor: '#0d0d0d',
+                noteBkgColor: '#fff0a8',
+                noteTextColor: '#0d0d0d',
+                noteBorderColor: '#0d0d0d',
+                actorBkg: '#fff0a8',
+                actorBorder: '#0d0d0d',
+                actorTextColor: '#0d0d0d',
+                actorLineColor: '#5f5945',
+                signalColor: '#0d0d0d',
+                signalTextColor: '#0d0d0d'
+              },
+              flowchart: { curve: 'basis', padding: 20, useMaxWidth: true, htmlLabels: true, wrappingWidth: 560 },
+              sequence: { useMaxWidth: true },
+              er: { useMaxWidth: true },
+              gantt: { useMaxWidth: true }
+            });
+            return mermaid;
+          })
+          .catch(err => {
+            console.error('[mermaid] failed to load:', err);
+            return null;
+          });
+      }
+      return mermaidPromise;
+    }
+
+    async function renderMermaid() {
+      const pres = document.querySelectorAll('pre[data-mermaid]');
+      if (!pres.length) return;
+
+      const [mermaid] = await Promise.all([getMermaid(), waitForFonts()]);
+      if (!mermaid) return;
+
+      let i = 0;
+      for (const pre of pres) {
+        const code = pre.querySelector('code');
+        if (!code) continue;
+        const source = code.textContent;
+
+        const div = document.createElement('div');
+        div.className = 'mermaid';
+        div.textContent = 'Rendering diagram…';
+        pre.replaceWith(div);
+
+        const id = `mermaid-d${Date.now()}-${i++}`;
+        try {
+          const { svg } = await mermaid.render(id, source);
+          div.innerHTML = svg;
+          div.classList.add('mermaid-rendered');
+
+          const tools = document.createElement('div');
+          tools.className = 'mermaid-tools';
+
+          const copyBtn = document.createElement('button');
+          copyBtn.className = 'mermaid-copy';
+          copyBtn.type = 'button';
+          copyBtn.textContent = 'Copy source';
+          copyBtn.addEventListener('click', async () => {
+            const ok = await copyText(source);
+            copyBtn.textContent = ok ? 'Copied' : 'Failed';
+            setTimeout(() => (copyBtn.textContent = 'Copy source'), 1500);
+          });
+
+          const viewBtn = document.createElement('button');
+          viewBtn.className = 'mermaid-view';
+          viewBtn.type = 'button';
+          viewBtn.textContent = 'View graph';
+          viewBtn.setAttribute('aria-label', 'View this graph fullscreen');
+          viewBtn.addEventListener('click', () => openGraphView(div, viewBtn));
+
+          tools.appendChild(copyBtn);
+          tools.appendChild(viewBtn);
+          div.appendChild(tools);
+        } catch (err) {
+          document.getElementById('d' + id)?.remove();
+          document.getElementById(id)?.remove();
+          div.className = 'mermaid mermaid-error';
+          div.textContent = 'Diagram error: ' + (err && err.message ? err.message : 'could not render');
+        }
+      }
+    }
+
+    let graphOverlay = null;
+    let graphView = null;
+
+    function diagramTitleFor(el) {
+      const content = document.querySelector('.md-content');
+      if (!content) return 'Diagram';
+      let title = 'Diagram';
+      for (const node of content.querySelectorAll('h1, h2, h3, h4, h5, h6, .mermaid')) {
+        if (node === el) break;
+        if (/^H[1-6]$/.test(node.tagName)) title = node.textContent.trim();
+      }
+      return title;
+    }
+
+    function createGraphOverlay() {
+      const ov = document.createElement('div');
+      ov.className = 'graph-overlay';
+      ov.setAttribute('role', 'dialog');
+      ov.setAttribute('aria-modal', 'true');
+      ov.setAttribute('aria-label', 'Fullscreen diagram');
+      ov.innerHTML = `
+        <div class="graph-bar">
+          <span class="graph-title">Diagram</span>
+          <span class="graph-hint">scroll to zoom &middot; drag to pan &middot; double-click to reset &middot; esc to close</span>
+          <button class="graph-close" type="button">Close &times;</button>
+        </div>
+        <div class="graph-viewport">
+          <div class="graph-zoom"><div class="graph-stage"></div></div>
+        </div>`;
+      document.body.appendChild(ov);
+
+      const viewport = ov.querySelector('.graph-viewport');
+      const stage = ov.querySelector('.graph-stage');
+      graphView = { ov, viewport, stage, scale: 1, x: 0, y: 0, nw: 1, nh: 1 };
+
+      const apply = () => {
+        stage.style.transform = `translate(${graphView.x}px, ${graphView.y}px) scale(${graphView.scale})`;
+      };
+      graphView.apply = apply;
+
+      const fit = () => {
+        const r = viewport.getBoundingClientRect();
+        const pad = 56;
+        const s = Math.min((r.width - pad) / graphView.nw, (r.height - pad) / graphView.nh, 1.4);
+        graphView.scale = Math.max(0.05, s);
+        graphView.x = (r.width - graphView.nw * graphView.scale) / 2;
+        graphView.y = (r.height - graphView.nh * graphView.scale) / 2;
+        apply();
+      };
+      graphView.fit = fit;
+
+      ov.querySelector('.graph-close').addEventListener('click', closeGraphView);
+      ov.addEventListener('click', e => { if (e.target === ov || e.target === viewport) closeGraphView(); });
+
+      viewport.addEventListener('wheel', e => {
+        e.preventDefault();
+        const r = viewport.getBoundingClientRect();
+        const mx = e.clientX - r.left;
+        const my = e.clientY - r.top;
+        const prev = graphView.scale;
+        const next = Math.min(6, Math.max(0.05, prev * (e.deltaY < 0 ? 1.14 : 1 / 1.14)));
+        graphView.x = mx - (mx - graphView.x) * (next / prev);
+        graphView.y = my - (my - graphView.y) * (next / prev);
+        graphView.scale = next;
+        apply();
+      }, { passive: false });
+
+      let dragging = false, lastX = 0, lastY = 0;
+      viewport.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        dragging = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        viewport.classList.add('dragging');
+        try { viewport.setPointerCapture(e.pointerId); } catch (err) {}
+      });
+      viewport.addEventListener('pointermove', e => {
+        if (!dragging) return;
+        graphView.x += e.clientX - lastX;
+        graphView.y += e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        apply();
+      });
+      const stopDrag = e => {
+        if (!dragging) return;
+        dragging = false;
+        viewport.classList.remove('dragging');
+        try { viewport.releasePointerCapture(e.pointerId); } catch (err) {}
+      };
+      viewport.addEventListener('pointerup', stopDrag);
+      viewport.addEventListener('pointercancel', stopDrag);
+      viewport.addEventListener('dblclick', fit);
+
+      return ov;
+    }
+
+    function graphEsc(e) {
+      if (e.key === 'Escape') closeGraphView();
+    }
+
+    function openGraphView(div, trigger) {
+      const svg = div.querySelector('svg');
+      if (!svg) return;
+      const ov = graphOverlay || (graphOverlay = createGraphOverlay());
+
+      const clone = svg.cloneNode(true);
+      clone.removeAttribute('style');
+      const vb = clone.viewBox && clone.viewBox.baseVal;
+      const w = (vb && vb.width) || svg.clientWidth || 900;
+      const h = (vb && vb.height) || svg.clientHeight || 600;
+      clone.setAttribute('width', w);
+      clone.setAttribute('height', h);
+      clone.style.width = w + 'px';
+      clone.style.height = h + 'px';
+
+      graphView.nw = w;
+      graphView.nh = h;
+      graphView.stage.innerHTML = '';
+      graphView.stage.appendChild(clone);
+
+      ov.querySelector('.graph-title').textContent = diagramTitleFor(div);
+      ov.classList.add('open');
+      document.body.style.overflow = 'hidden';
+      document.removeEventListener('keydown', graphEsc);
+      document.addEventListener('keydown', graphEsc);
+      requestAnimationFrame(() => graphView.fit());
+      if (trigger) trigger.blur();
+    }
+
+    function closeGraphView() {
+      if (!graphOverlay) return;
+      graphOverlay.classList.remove('open');
+      document.body.style.overflow = '';
+      document.removeEventListener('keydown', graphEsc);
+    }
+
+    function enhanceCode() {
+      document.querySelectorAll('.md-content pre').forEach(pre => {
+        const code = pre.querySelector('code');
+        if (!code) return;
+
+        if (
+          code.classList.contains('language-mermaid') ||
+          code.classList.contains('mermaid') ||
+          code.dataset.lang === 'mermaid'
+        ) {
+          pre.dataset.mermaid = 'true';
+          return;
+        }
+
+        if (typeof hljs !== 'undefined') {
+          hljs.highlightElement(code);
+        }
+
+        const lang = (code.className.match(/language-([\w+-]+)/) || [, 'text'])[1];
+        const wrap = document.createElement('div');
+        wrap.className = 'codeblock';
+        wrap.innerHTML = `<div class="code-bar"><span>${esc(lang)}</span><button class="copy-btn" type="button">Copy</button></div>`;
+        pre.replaceWith(wrap);
+        wrap.appendChild(pre);
+
+        const btn = wrap.querySelector('.copy-btn');
+        btn.addEventListener('click', async () => {
+          const ok = await copyText(code.innerText);
+          btn.textContent = ok ? 'Copied' : 'Failed';
+          setTimeout(() => (btn.textContent = 'Copy'), 1500);
+        });
+      });
+
+      document.querySelectorAll('.md-content table').forEach(table => {
+        if (!table.parentElement.classList.contains('table-wrapper')) {
+          const wrapper = document.createElement('div');
+          wrapper.className = 'table-wrapper';
+          table.parentNode.insertBefore(wrapper, table);
+          wrapper.appendChild(table);
+        }
+      });
+    }
+
+    const ALERTS = {
+      note: 'Note',
+      tip: 'Tip',
+      important: 'Important',
+      warning: 'Warning',
+      caution: 'Caution'
+    };
+
+    function enhanceAlerts() {
+      document.querySelectorAll('.md-content blockquote').forEach(bq => {
+        const first = bq.firstElementChild;
+        if (!first || first.tagName !== 'P') return;
+
+        const m = first.innerHTML.match(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(?:<br\s*\/?>)?\s*/i);
+        if (!m) return;
+
+        const type = m[1].toLowerCase();
+        first.innerHTML = first.innerHTML.slice(m[0].length);
+        if (!first.textContent.trim() && !first.children.length) first.remove();
+
+        const title = document.createElement('div');
+        title.className = 'alert-title';
+        title.textContent = ALERTS[type];
+
+        bq.classList.add('alert', `alert-${type}`);
+        bq.insertBefore(title, bq.firstChild);
+      });
+    }
+
+    async function renderPost(slug, targetSection) {
+      const posts = await loadIndex();
+      const meta = posts.find(p => p.slug === slug);
+
+      if (!meta) {
+        currentPostSlug = null;
+        app.innerHTML = `<div class="status-msg">Post not found. <a href="#home" data-nav-home="true">Back to all posts</a></div>`;
+        return;
+      }
+
+      currentPostSlug = slug;
+      document.title = `${meta.title} | swapgs64`;
+
+      try {
+        const md = await loadMarkdown(slug);
+        const html = typeof marked !== 'undefined' ? marked.parse(md) : `<pre>${esc(md)}</pre>`;
+        const minutes = Math.max(1, Math.round(md.split(/\s+/).length / 220));
+
+        app.innerHTML = `
+          <article class="article">
+            <a href="#home" class="back-btn" data-nav-home="true">All posts</a>
+            <header class="article-header">
+              <div class="article-head-main">
+                <p class="article-kicker">${minutes} min read</p>
+                <h1>${esc(meta.title)}</h1>
+              </div>
+              <div class="article-side">
+                <span class="article-side-label">Tags</span>
+                <div class="tags">${meta.tags.map(tagLink).join('')}</div>
+              </div>
+            </header>
+            <div class="md-content">${html}</div>
+          </article>
+        `;
+
+        enhanceHeadings();
+        enhanceTOC();
+        enhanceLinks();
+        enhanceAlerts();
+        enhanceCode();
+        await renderMermaid();
+
+        if (targetSection) {
+          const target = document.getElementById(targetSection);
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth' });
+          } else {
+            window.scrollTo(0, 0);
+          }
+        } else {
+          window.scrollTo(0, 0);
+        }
+
+        progress.style.opacity = 1;
+        updateProgress();
+      } catch (err) {
+        currentPostSlug = null;
+        app.innerHTML = `<div class="status-msg">Could not load this post. <a href="#home" data-nav-home="true">Back to all posts</a></div>`;
+      }
+    }
+
+    function updateProgress() {
+      const max = document.documentElement.scrollHeight - window.innerHeight;
+      progress.style.transform = `scaleX(${max > 0 ? Math.min(1, window.scrollY / max) : 0})`;
+    }
+
+    function parsePostRoute(hash) {
+      const raw = hash.slice(3);
+      let slug = raw;
+      let section = null;
+
+      if (slug.includes('&section=')) {
+        const parts = slug.split('&section=');
+        slug = parts[0];
+        section = parts[1];
+      } else if (slug.includes('&heading=')) {
+        const parts = slug.split('&heading=');
+        slug = parts[0];
+        section = parts[1];
+      } else if (slug.includes('&id=')) {
+        const parts = slug.split('&id=');
+        slug = parts[0];
+        section = parts[1];
+      } else if (slug.includes('#')) {
+        const parts = slug.split('#');
+        slug = parts[0];
+        section = parts[1];
+      }
+
+      return {
+        slug: decodeURIComponent(slug).trim(),
+        section: section ? decodeURIComponent(section).trim() : null
+      };
+    }
+
+    async function router() {
+      const hash = window.location.hash;
+
+      if (hash.startsWith('#p=')) {
+        const { slug, section } = parsePostRoute(hash);
+        if (currentPostSlug === slug) {
+          if (section) {
+            const target = document.getElementById(section);
+            if (target) {
+              target.scrollIntoView({ behavior: 'smooth' });
+            }
+          } else {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        } else {
+          await renderPost(slug, section);
+        }
+      } else if (hash.startsWith('#tag=')) {
+        currentPostSlug = null;
+        renderHome(decodeURIComponent(hash.slice(5)).trim());
+        window.scrollTo(0, 0);
+      } else if (currentPostSlug && hash.length > 1 && hash !== '#home' && !hash.startsWith('#tag=')) {
+        const potentialId = decodeURIComponent(hash.slice(1));
+        const target = document.getElementById(potentialId);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth' });
+          history.replaceState(null, '', `#p=${encodeURIComponent(currentPostSlug)}&section=${encodeURIComponent(potentialId)}`);
+          return;
+        }
+        currentPostSlug = null;
+        renderHome();
+      } else {
+        currentPostSlug = null;
+        renderHome();
+      }
+    }
+
+    document.addEventListener('click', e => {
+      const a = e.target.closest('a');
+      if (!a) return;
+
+      const href = a.getAttribute('href');
+      if (!href) return;
+
+      if (a.dataset.navHome === 'true') {
+        e.preventDefault();
+        if (window.location.hash !== '#home' && window.location.hash !== '') {
+          window.location.hash = '#home';
+        } else {
+          currentPostSlug = null;
+          renderHome();
+          window.scrollTo(0, 0);
+        }
+        return;
+      }
+
+      if (href.startsWith('#') && href !== '#' && href !== '#home' && !href.startsWith('#p=') && !href.startsWith('#tag=')) {
+        const targetId = decodeURIComponent(href.slice(1));
+        const target = document.getElementById(targetId);
+        if (target) {
+          e.preventDefault();
+          target.scrollIntoView({ behavior: 'smooth' });
+          if (currentPostSlug) {
+            history.pushState(null, '', `#p=${encodeURIComponent(currentPostSlug)}&section=${encodeURIComponent(targetId)}`);
+          }
+        }
+      }
+    });
+
+    window.addEventListener('scroll', updateProgress, { passive: true });
+    window.addEventListener('hashchange', router);
+    window.addEventListener('DOMContentLoaded', router);
+  </script>
+</body>
+</html>
